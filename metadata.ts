@@ -414,10 +414,6 @@ function candidateModelIDs(candidate: CatalogJoinCandidate): string[] {
   );
 }
 
-function isModelIDSuffix(left: string, right: string): boolean {
-  return left !== right && (left.endsWith(`/${right}`) || right.endsWith(`/${left}`));
-}
-
 function chooseJoinCandidate(
   candidates: readonly CatalogJoinCandidate[],
   isBuiltin: (candidate: CatalogJoinCandidate) => boolean,
@@ -458,19 +454,76 @@ export function buildCatalogJoin(
   return candidates;
 }
 
+/** Candidate positions by exact model id and by every `/`-suffix of a model
+ * id. Built once per candidate array: the transform passes one catalog
+ * snapshot for every discovered model, so a join is a few map reads instead
+ * of full passes over the catalog (thousands of models x thousands of rows
+ * froze the host for 15 s+ per rebuild). */
+interface CandidateIndex {
+  readonly size: number;
+  readonly byID: Map<string, number[]>;
+  readonly bySuffix: Map<string, number[]>;
+}
+
+const candidateIndexes = new WeakMap<readonly CatalogJoinCandidate[], CandidateIndex>();
+
+/** Every non-empty remainder after a `/` in the id (`a/b/c` -> `b/c`, `c`). */
+function slashSuffixes(id: string): string[] {
+  const suffixes: string[] = [];
+  for (let slash = id.indexOf("/"); slash !== -1; slash = id.indexOf("/", slash + 1)) {
+    if (slash + 1 < id.length) suffixes.push(id.slice(slash + 1));
+  }
+  return suffixes;
+}
+
+function indexPosition(index: Map<string, number[]>, key: string, position: number): void {
+  const positions = index.get(key);
+  if (positions === undefined) index.set(key, [position]);
+  else if (positions[positions.length - 1] !== position) positions.push(position);
+}
+
+function candidateIndex(candidates: readonly CatalogJoinCandidate[]): CandidateIndex {
+  const cached = candidateIndexes.get(candidates);
+  if (cached !== undefined && cached.size === candidates.length) return cached;
+  const byID = new Map<string, number[]>();
+  const bySuffix = new Map<string, number[]>();
+  candidates.forEach((candidate, position) => {
+    for (const id of candidateModelIDs(candidate)) {
+      indexPosition(byID, id, position);
+      for (const suffix of slashSuffixes(id)) indexPosition(bySuffix, suffix, position);
+    }
+  });
+  const index: CandidateIndex = { size: candidates.length, byID, bySuffix };
+  candidateIndexes.set(candidates, index);
+  return index;
+}
+
 /** All other-provider candidates matching this model id: exact matches win,
- * suffix matches (`vendor/model` vs `model`) are the fallback pool. */
+ * suffix matches (`vendor/model` vs `model`) are the fallback pool. Both keep
+ * the candidates' original order. */
 function matchingCandidates(
   providerID: string,
   modelID: string,
   candidates: readonly CatalogJoinCandidate[],
 ): CatalogJoinCandidate[] {
-  const otherProviders = candidates.filter((candidate) => candidate.providerID !== providerID);
-  const exact = otherProviders.filter((candidate) => candidateModelIDs(candidate).includes(modelID));
+  const index = candidateIndex(candidates);
+  const otherProviders = (positions: Iterable<number>): CatalogJoinCandidate[] => {
+    const matches: CatalogJoinCandidate[] = [];
+    for (const position of positions) {
+      const candidate = candidates[position];
+      if (candidate !== undefined && candidate.providerID !== providerID) matches.push(candidate);
+    }
+    return matches;
+  };
+  const exact = otherProviders(index.byID.get(modelID) ?? []);
   if (exact.length > 0) return exact;
-  return otherProviders.filter((candidate) =>
-    candidateModelIDs(candidate).some((candidateID) => isModelIDSuffix(modelID, candidateID)),
-  );
+  // Suffix matches in both directions: candidate ids ending in `/<modelID>`,
+  // and candidate ids equal to a `/`-suffix of this id.
+  const pool = new Set<number>(index.bySuffix.get(modelID) ?? []);
+  for (const suffix of slashSuffixes(modelID)) {
+    for (const position of index.byID.get(suffix) ?? []) pool.add(position);
+  }
+  return otherProviders([...pool].sort((left, right) => left - right));
 }
 
 function chooseCatalogCandidate(

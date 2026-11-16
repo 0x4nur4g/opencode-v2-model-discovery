@@ -1438,6 +1438,19 @@ function registryJoinEligible(
   return true;
 }
 
+/** True when a poll returned exactly the payload already held (ids, names,
+ * metadata, order): the applied catalog state is still current. */
+function samePayload(
+  previous: readonly ModelEntry[] | undefined,
+  next: readonly ModelEntry[],
+): boolean {
+  return (
+    previous !== undefined &&
+    previous.length === next.length &&
+    JSON.stringify(previous) === JSON.stringify(next)
+  );
+}
+
 /**
  * Catalog transform body: read the closure map and enrich matching models.
  * Per-model try/catch: a model missing from the draft or a rejecting update
@@ -1624,11 +1637,14 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
 
   let discovered = new Map<string, ModelEntry[]>();
   // Transform fast-path bookkeeping: the host re-runs the catalog transform on
-  // every rebuild, and with a rehydrated payload each full application cost
-  // 5-12s (1379 rows x per-model draft calls). `stateVersion` bumps whenever
-  // the closure state changes (poll results, registry join); the transform
-  // then skips re-application until the next change, unless a probe shows the
-  // draft lost our rows.
+  // every rebuild. `stateVersion` bumps whenever the closure state changes
+  // (changed poll payloads, registry join); the transform skips
+  // re-application while a probe shows the draft still carries our rows, and
+  // the refresh cycle skips its reload while nothing changed. Since v2.2.5
+  // every rebuild hands a fresh draft (journal: 0 skips vs 1,086 probe-misses),
+  // so the full application itself must stay cheap: the catalog join is
+  // indexed (metadata.ts candidateIndex). Before that index, the per-model
+  // linear join froze the host 15-16 s per rebuild at 3,411 models.
   let stateVersion = 1;
   let appliedVersion = 0;
   const ownedModelIds = new Map<string, Set<string>>();
@@ -1729,7 +1745,9 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
   const applyPollResults = (results: ReadonlyMap<string, ModelEntry[] | undefined>): void => {
     for (const [providerID, models] of results) {
       if (models === undefined) continue;
-      stateVersion += 1;
+      // An identical re-poll leaves the applied state current: no version
+      // bump, so the cycle skips its catalog reload (a full host rebuild).
+      if (!samePayload(discovered.get(providerID), models)) stateVersion += 1;
       // Successful polls (including successful empty ones) refresh the cache
       // TTL clock; failed polls leave the last success untouched so the next
       // interval retry stays eligible. Reconcile runs only here, on actual
@@ -2048,9 +2066,18 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
           mergedModelIds.set(providerID, new Set(models.map((model) => model.id)));
         }
       }
-      // Re-fire the catalog transform so the fresh closure map commits. No
-      // surface means poll-only mode: clocks and snapshots still advance.
-      if (catalogRegistration !== undefined && catalogSurface !== undefined) {
+      // Re-fire the catalog transform so the fresh closure map commits, but
+      // only when the closure state moved past what the transform last
+      // applied (or a command asked): every reload is a full host catalog
+      // rebuild, and a cycle whose polls all failed or came back identical
+      // changes nothing. No surface means poll-only mode: clocks and
+      // snapshots still advance.
+      const stateChanged = appliedVersion !== stateVersion || pendingRemovals.size > 0;
+      if (
+        catalogRegistration !== undefined &&
+        catalogSurface !== undefined &&
+        (stateChanged || mode === "force" || mode === "merge")
+      ) {
         try {
           await catalogSurface.reload();
         } catch {
