@@ -120,7 +120,9 @@ An optional `parametersPath` endpoint (e.g. Bifrost's `/api/models/parameters`) 
 - `cacheFor` gates on the last **successful** poll; caching never delays recovery. The `models-discovery-rescan` command bypasses interval and TTL.
 - Config edits apply via the config-file watch (~0.5 s debounce) or the next poll cycle.
 - Refreshes are serialized with a generation guard: a slow poll can't commit stale results over a newer one.
-- Boot is background by default: `setup` resolves without waiting for the first poll, and the transform body stays quiet through the host's boot-time catalog rebuilds (each application of a rehydrated payload costs the host seconds of per-model draft writes). The deferred kickoff (`backgroundDeferMs`, default 3000 ms) arms the body and runs the first cycle right after boot, so discovered models appear moments later instead of gating readiness. Set `background: false` (or `OPENCODE_MODELS_DISCOVERY_BACKGROUND=false`) to await the first cycle inside `setup` with eager application instead.
+- A refresh cycle reloads the catalog only when its results changed what the transform applies (new or changed payloads, removals) or a command asked for it. Failed polls and identical re-polls trigger no host catalog rebuild.
+- The host hands the transform a fresh draft on every catalog rebuild, so every rebuild re-applies the full discovered set. The catalog join is indexed once per rebuild, so a full application of thousands of models costs milliseconds, not seconds.
+- Boot is background by default: `setup` resolves without waiting for the first poll, and the transform body stays quiet through the host's boot-time catalog rebuilds (each of them would re-apply the whole rehydrated payload). The deferred kickoff (`backgroundDeferMs`, default 3000 ms) arms the body and runs the first cycle right after boot, so discovered models appear moments later instead of gating readiness. Set `background: false` (or `OPENCODE_MODELS_DISCOVERY_BACKGROUND=false`) to await the first cycle inside `setup` with eager application instead.
 
 ## Commands
 
@@ -240,7 +242,7 @@ Limitations: no completion event reaches the TUI — reopen the model picker aft
 
 ```bash
 bun install
-bun test            # 180 tests
+bun test            # 190 tests
 bun run typecheck
 bun run smoke
 ```
