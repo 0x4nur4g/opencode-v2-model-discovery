@@ -2001,6 +2001,8 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
       // providers never respin on the next tick; a successful commit is what
       // actually refreshes catalog. Skipped providers must be stamped too —
       // otherwise they stay "due" every second and spin a no-op refresh.
+      // Keep the prior stamps: a superseded attempt releases them (see below).
+      const priorPolledMs = new Map(due.map((target) => [target.id, lastPolledMs.get(target.id)] as const));
       const attemptedAt = Date.now();
       for (const target of due) lastPolledMs.set(target.id, attemptedAt);
       // A merge cycle polls with enrichment forced on regardless of the
@@ -2020,7 +2022,16 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
         },
       });
       const mergeResults = mode === "merge" ? markMergeResults(results) : results;
-      if (generation !== latestGeneration) return undefined;
+      if (generation !== latestGeneration) {
+        // A superseded attempt committed nothing, so it must not count as an
+        // attempt. The newer cycle is already queued; with the stamps kept it
+        // sees these providers as polled and waits out the whole interval.
+        for (const [providerID, prior] of priorPolledMs) {
+          if (prior === undefined) lastPolledMs.delete(providerID);
+          else lastPolledMs.set(providerID, prior);
+        }
+        return undefined;
+      }
 
       // Failure bookkeeping: persist the sanitized marker for the state file
       // (console output never reaches opencode.log) and pause a provider after
