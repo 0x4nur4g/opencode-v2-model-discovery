@@ -46,6 +46,7 @@ import {
   effortVariants,
   entryMatches,
   extractEntries,
+  isPartialGatewayCatalog,
   mergeTargets,
   mergeVariants,
   parseParametersCapabilities,
@@ -64,12 +65,15 @@ import {
   type ModelVariantLite,
 } from "./metadata.ts";
 import {
+  DEFAULT_STATE_LOCK_STALE_MS,
+  acquireStateLock,
   buildStateFile,
   loadStateFile,
   mergedModelIdsFor,
   resolveStateFilePath,
   withMergedModelIds,
   writeStateFile,
+  type ProviderStateEntry,
   type ProviderStateError,
   type ProviderStateInput,
   type StateTrigger,
@@ -307,6 +311,10 @@ export interface ParametersPollContext {
   readonly bypassParameterCache?: boolean;
   /** Force-mode (rescan command) bypass for the experiential catalog TTL. */
   readonly bypassCatalogTtl?: boolean;
+  /** Opt-in partial-gateway catalog shrink guard. */
+  readonly retainOnPartial?: boolean;
+  /** Last-good per-provider models for partial-catalog comparison. */
+  readonly previousModels?: ReadonlyMap<string, readonly ModelEntry[]>;
   /** Sanitized per-provider failure sink for acks and the state file. */
   readonly onFailure?: (providerID: string, failure: PollFailure) => void;
 }
@@ -572,6 +580,62 @@ function buildPollURL(base: string, target: ProviderTarget, page: number): strin
   return url.toString();
 }
 
+async function enrichExperientialModels(
+  target: ProviderTarget,
+  result: readonly ModelEntry[],
+  timeoutMs: number,
+  bypassCatalogTtl: boolean,
+): Promise<void> {
+  if (target.enrich !== true) return;
+  const catalogURL = experientialCatalogURL(target.baseURL);
+  if (catalogURL === undefined) return;
+  const routeEfforts = await fetchExperientialRouteEfforts(catalogURL, timeoutMs, {
+    bypassTtl: bypassCatalogTtl,
+  });
+  if (routeEfforts === undefined) return;
+  for (const entry of result) {
+    const route = routeEfforts.get(entry.id);
+    if (route === undefined) continue;
+    const metadata: ModelMetadata = entry.metadata ?? {};
+    if (route.denied) {
+      metadata.reasoningDenied = true;
+    } else {
+      const variants = mergeVariants(metadata.variants, effortVariants(route.efforts));
+      if (variants !== undefined) metadata.variants = variants;
+    }
+    (entry as { metadata?: ModelMetadata }).metadata = metadata;
+  }
+}
+
+async function enrichParametersModels(
+  target: ProviderTarget,
+  result: readonly ModelEntry[],
+  authHeaders: Record<string, string>,
+  timeoutMs: number,
+  parameters: ParametersPollContext,
+): Promise<void> {
+  if (typeof target.parametersPath !== "string" || target.parametersPath.length === 0) return;
+  for (const entry of result) {
+    if (entry.metadata?.variants !== undefined) continue;
+    const outcome = await loadParametersMetadata(target, entry.id, authHeaders, timeoutMs, parameters);
+    if (!outcome.ok) continue;
+    const metadata: ModelMetadata = entry.metadata ?? {};
+    const variants = mergeVariants(metadata.variants, outcome.variants);
+    if (variants !== undefined) metadata.variants = variants;
+    if (metadata.limit === undefined && outcome.limit !== undefined) metadata.limit = outcome.limit;
+    if (metadata.capabilities === undefined && outcome.capabilities !== undefined) {
+      metadata.capabilities = outcome.capabilities;
+    }
+    if (
+      metadata.capabilities !== undefined ||
+      metadata.limit !== undefined ||
+      metadata.variants !== undefined
+    ) {
+      (entry as { metadata?: ModelMetadata }).metadata = metadata;
+    }
+  }
+}
+
 /**
  * Poll one provider. Undefined result means keep the previous discovered list.
  * Timeout precedence: the target's per-provider pollTimeoutMs (auto targets)
@@ -626,6 +690,8 @@ export async function pollProvider(
         );
   const collected: ModelEntry[] = [];
   const seenIds = new Set<string>();
+  const modelsPollStartMs = Date.now();
+  let lastStatus = 200;
 
   for (let page = 1; page <= maxPages; page += 1) {
     const pageURL = buildPollURL(url, target, page);
@@ -645,6 +711,7 @@ export async function pollProvider(
       report(outcome.marker, outcome.status);
       return undefined;
     }
+    lastStatus = outcome.status;
 
     const entries = extractEntries(outcome.value, target.enrich === true);
     if (entries === undefined) {
@@ -666,74 +733,26 @@ export async function pollProvider(
     if (entries.length === 0 || added === 0) break;
     if (pagination.perPage !== undefined && entries.length < pagination.perPage) break;
   }
+  const modelsPollDurationMs = Date.now() - modelsPollStartMs;
 
   const filtered = collected.filter((entry) => entryMatches(entry, target.filter));
   const result = target.enrich
     ? filtered.map((entry) => ({ ...entry, enrich: true as const }))
     : filtered;
 
-  // Experiential Labs public catalog: the gateway's bare /models listing gets
-  // effort data from one keyless catalog lookup per poll (never per entry),
-  // only for enrich-enabled targets on that exact host. A catalog failure
-  // never fails the poll: models still return with whatever metadata they had.
-  if (target.enrich === true) {
-    const catalogURL = experientialCatalogURL(target.baseURL);
-    if (catalogURL !== undefined) {
-      const routeEfforts = await fetchExperientialRouteEfforts(catalogURL, timeoutMs, {
-        bypassTtl: parameters?.bypassCatalogTtl === true,
-      });
-      if (routeEfforts !== undefined) {
-        for (const entry of result) {
-          const route = routeEfforts.get(entry.id);
-          if (route === undefined) continue;
-          const metadata: ModelMetadata = entry.metadata ?? {};
-          if (route.denied) {
-            // Explicit deny: the default route declares no usable efforts, so
-            // guessed models.dev join variants must not be presented for it.
-            metadata.reasoningDenied = true;
-          } else {
-            const variants = mergeVariants(metadata.variants, effortVariants(route.efforts));
-            if (variants !== undefined) metadata.variants = variants;
-          }
-          (entry as { metadata?: ModelMetadata }).metadata = metadata;
-        }
-      }
-    }
+  const retainOnPartial = target.retainOnPartial ?? parameters?.retainOnPartial ?? false;
+  if (
+    retainOnPartial &&
+    isPartialGatewayCatalog(parameters?.previousModels?.get(target.id), result, modelsPollDurationMs)
+  ) {
+    safeFailure("partial-catalog", target.id, lastStatus);
+    report("partial-catalog", lastStatus);
+    return undefined;
   }
 
-  if (typeof target.parametersPath === "string" && target.parametersPath.length > 0) {
-    for (const entry of result) {
-      if (entry.metadata?.variants !== undefined) continue;
-      const outcome = await loadParametersMetadata(
-        target,
-        entry.id,
-        buildAuthHeaders(),
-        timeoutMs,
-        parameters ?? {},
-      );
-      if (outcome.ok) {
-        const metadata: ModelMetadata = entry.metadata ?? {};
-        const variants = mergeVariants(metadata.variants, outcome.variants);
-        if (variants !== undefined) metadata.variants = variants;
-        // One fetch, three contributions: the parameters result composes as a
-        // provider contribution and fills only the fields the standard pass
-        // did not supply (provider-rich wins per field).
-        if (metadata.limit === undefined && outcome.limit !== undefined) {
-          metadata.limit = outcome.limit;
-        }
-        if (metadata.capabilities === undefined && outcome.capabilities !== undefined) {
-          metadata.capabilities = outcome.capabilities;
-        }
-        if (
-          metadata.capabilities !== undefined ||
-          metadata.limit !== undefined ||
-          metadata.variants !== undefined
-        ) {
-          (entry as { metadata?: ModelMetadata }).metadata = metadata;
-        }
-      }
-    }
-  }
+  // Experiential Labs public catalog + optional parameters endpoint backfill.
+  await enrichExperientialModels(target, result, timeoutMs, parameters?.bypassCatalogTtl === true);
+  await enrichParametersModels(target, result, buildAuthHeaders(), timeoutMs, parameters ?? {});
 
   console.log(
     `${LOG_PREFIX} Provider "${target.id}": ${result.length} model(s) discovered [${new Date().toISOString()}]`,
@@ -1528,6 +1547,220 @@ export function applyDiscovered(
   }
 }
 
+type RefreshMode = "normal" | "force" | "watch" | "merge";
+
+interface CycleSyncDeps {
+  readonly statePath: string;
+  readonly lastSuccessMs: Map<string, number>;
+  readonly lastPolledMs: Map<string, number>;
+  readonly lastModelCounts: Map<string, number>;
+  readonly lastTriggers: Map<string, StateTrigger>;
+  readonly authBlockedUntil: Map<string, number>;
+  readonly lastErrorByProvider: Map<string, ProviderStateError>;
+  readonly mergedModelIds: Map<string, Set<string>>;
+  readonly commitProviderModels: (providerID: string, models: readonly ModelEntry[]) => void;
+  readonly getLastRescanAtMs: () => number | undefined;
+  readonly setLastRescanAtMs: (ms: number) => void;
+}
+
+function adoptDiskProviderEntry(
+  providerID: string,
+  diskEntry: ProviderStateEntry,
+  deps: CycleSyncDeps,
+): void {
+  const diskSuccessMs = Date.parse(diskEntry.lastSuccessAt);
+  const diskPolledMs = Date.parse(diskEntry.lastPolledAt);
+  const localSuccessMs = deps.lastSuccessMs.get(providerID) ?? 0;
+  const localPolledMs = deps.lastPolledMs.get(providerID) ?? 0;
+  const fresherPoll = Number.isFinite(diskPolledMs) && diskPolledMs > localPolledMs;
+
+  if (fresherPoll) {
+    deps.lastPolledMs.set(providerID, diskPolledMs);
+    deps.lastTriggers.set(providerID, diskEntry.lastTrigger);
+    if (diskEntry.lastError !== undefined) deps.lastErrorByProvider.set(providerID, diskEntry.lastError);
+    else deps.lastErrorByProvider.delete(providerID);
+  }
+
+  if (!Number.isFinite(diskSuccessMs) || diskSuccessMs <= 0 || diskSuccessMs <= localSuccessMs) return;
+  deps.lastSuccessMs.set(providerID, diskSuccessMs);
+  deps.lastModelCounts.set(providerID, diskEntry.modelCount);
+  deps.lastTriggers.set(providerID, diskEntry.lastTrigger);
+  deps.authBlockedUntil.delete(providerID);
+  if (diskEntry.lastError === undefined) deps.lastErrorByProvider.delete(providerID);
+  else if (!fresherPoll) deps.lastErrorByProvider.set(providerID, diskEntry.lastError);
+  if (diskEntry.mergedModelIds !== undefined && diskEntry.mergedModelIds.length > 0) {
+    deps.mergedModelIds.set(providerID, new Set(diskEntry.mergedModelIds));
+  } else {
+    deps.mergedModelIds.delete(providerID);
+  }
+  if (diskEntry.models !== undefined || diskEntry.modelCount === 0) {
+    deps.commitProviderModels(providerID, diskEntry.models ?? []);
+  }
+}
+
+function syncFreshStateFromDisk(
+  desiredTargets: readonly ProviderTarget[],
+  deps: CycleSyncDeps,
+): void {
+  const diskState = loadStateFile(deps.statePath);
+  if (diskState === null) return;
+  if (diskState.lastRescanAt !== undefined) {
+    const diskRescanMs = Date.parse(diskState.lastRescanAt);
+    if (Number.isFinite(diskRescanMs) && diskRescanMs > (deps.getLastRescanAtMs() ?? 0)) {
+      deps.setLastRescanAtMs(diskRescanMs);
+    }
+  }
+  for (const target of desiredTargets) {
+    const diskEntry = diskState.providers[target.id];
+    if (diskEntry !== undefined) adoptDiskProviderEntry(target.id, diskEntry, deps);
+  }
+}
+
+interface CycleLockDeps extends CycleSyncDeps {
+  readonly globalIntervalSeconds: number;
+  readonly globalCacheForSeconds?: number;
+  readonly globalPollTimeoutMs: number;
+}
+
+function acquireCycleStateLock(
+  mode: RefreshMode,
+  desired: readonly ProviderTarget[],
+  due: ProviderTarget[],
+  pollable: ProviderTarget[],
+  skipped: readonly string[],
+  deps: CycleLockDeps,
+): { due: ProviderTarget[]; pollable: ProviderTarget[]; busy: boolean; release?: () => void } {
+  if (mode === "force" || mode === "merge" || pollable.length === 0) {
+    return { due, pollable, busy: false };
+  }
+  const maxTimeoutMs = Math.max(
+    deps.globalPollTimeoutMs,
+    ...pollable.map((target) => target.pollTimeoutMs ?? 0),
+  );
+  const lock = acquireStateLock(
+    deps.statePath,
+    Math.max(DEFAULT_STATE_LOCK_STALE_MS, maxTimeoutMs * 2),
+  );
+  if (lock.status === "busy") {
+    const deferredIds = new Set(pollable.map((target) => target.id));
+    return { due: due.filter((target) => !deferredIds.has(target.id)), pollable: [], busy: true };
+  }
+  if (lock.status !== "acquired") return { due, pollable, busy: false };
+  try {
+    syncFreshStateFromDisk(desired, deps);
+    const stillDueIds = new Set(
+      computeDueTargets(
+        desired,
+        deps.lastPolledMs,
+        Date.now(),
+        deps.globalIntervalSeconds,
+        deps.lastSuccessMs,
+        deps.globalCacheForSeconds,
+        mode === "watch",
+        deps.authBlockedUntil,
+      ).map((target) => target.id),
+    );
+    const skippedIds = new Set(skipped);
+    return {
+      due: due.filter((target) => skippedIds.has(target.id) || stillDueIds.has(target.id)),
+      pollable: pollable.filter((target) => stillDueIds.has(target.id)),
+      busy: false,
+      release: lock.release,
+    };
+  } catch (err) {
+    lock.release();
+    throw err;
+  }
+}
+
+function applyCycleFailures(
+  pollable: readonly ProviderTarget[],
+  cycleFailures: ReadonlyMap<string, PollFailure>,
+  authBlockedUntil: Map<string, number>,
+  lastErrorByProvider: Map<string, ProviderStateError>,
+  authBackoffMs: number,
+): void {
+  const settledAt = Date.now();
+  for (const target of pollable) {
+    const failure = cycleFailures.get(target.id);
+    if (failure === undefined) {
+      authBlockedUntil.delete(target.id);
+      lastErrorByProvider.delete(target.id);
+      continue;
+    }
+    lastErrorByProvider.set(target.id, {
+      marker: failure.marker,
+      ...(failure.status !== undefined ? { status: failure.status } : {}),
+      at: new Date(settledAt).toISOString(),
+    });
+    if ((failure.status === 401 || failure.status === 403) && authBackoffMs > 0) {
+      authBlockedUntil.set(target.id, settledAt + authBackoffMs);
+    }
+  }
+}
+
+function buildCycleProviderEntry(
+  target: { id: string; cacheForSeconds?: number },
+  polledIds: ReadonlySet<string>,
+  trigger: StateTrigger,
+  discovered: ReadonlyMap<string, ModelEntry[]>,
+  deps: CycleLockDeps,
+): { entry: ProviderStateInput; entryTrigger: StateTrigger } | undefined {
+  const successMs = deps.lastSuccessMs.get(target.id);
+  const polledMs = deps.lastPolledMs.get(target.id);
+  if (successMs === undefined && polledMs === undefined) return undefined;
+  const entryTrigger = polledIds.has(target.id)
+    ? trigger
+    : (deps.lastTriggers.get(target.id) ?? trigger);
+  let entry: ProviderStateInput = {
+    lastSuccessMs: successMs,
+    lastPolledMs: polledMs,
+    modelCount: deps.lastModelCounts.get(target.id) ?? 0,
+    cacheForSeconds: target.cacheForSeconds ?? deps.globalCacheForSeconds ?? null,
+    lastTrigger: entryTrigger,
+    models: discovered.get(target.id),
+  };
+  const lastError = deps.lastErrorByProvider.get(target.id);
+  if (lastError !== undefined) entry.lastError = lastError;
+  const mergedIds = deps.mergedModelIds.get(target.id);
+  if (mergedIds !== undefined) entry = withMergedModelIds(entry, [...mergedIds]);
+  return { entry, entryTrigger };
+}
+
+function snapshotCycleState(
+  mode: RefreshMode,
+  due: readonly ProviderTarget[],
+  targets: readonly ProviderTarget[],
+  discovered: ReadonlyMap<string, ModelEntry[]>,
+  deps: CycleLockDeps,
+): void {
+  if (due.length === 0) return;
+  try {
+    const trigger: StateTrigger =
+      mode === "force" || mode === "merge" ? "command" : mode === "watch" ? "watch" : "poll";
+    if (mode === "force") deps.setLastRescanAtMs(Date.now());
+    const polledIds = new Set(due.map((target) => target.id));
+    const entries = new Map<string, ProviderStateInput>();
+    const stateTargets: Array<{ id: string; cacheForSeconds?: number }> = [...targets];
+    for (const providerID of discovered.keys()) {
+      if (!stateTargets.some((target) => target.id === providerID)) {
+        stateTargets.push({ id: providerID });
+      }
+    }
+    for (const target of stateTargets) {
+      const built = buildCycleProviderEntry(target, polledIds, trigger, discovered, deps);
+      if (built === undefined) continue;
+      entries.set(target.id, built.entry);
+      deps.lastTriggers.set(target.id, built.entryTrigger);
+    }
+    if (entries.size > 0) {
+      writeStateFile(deps.statePath, buildStateFile(entries, deps.getLastRescanAtMs()));
+    }
+  } catch {
+    safeFailure("state-file-write", "runtime");
+  }
+}
+
 export async function setup(ctx: PluginContextLite): Promise<Cleanup | void> {
   try {
     return await setupInternal(ctx);
@@ -1621,6 +1854,13 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
     typeof ctx.options.requireAuth === "boolean"
       ? ctx.options.requireAuth
       : isTruthyEnv(process.env.OPENCODE_MODELS_DISCOVERY_REQUIRE_AUTH);
+
+  // retainOnPartial: plugin option > env > off. Per-provider
+  // `modelsDiscovery.retainOnPartial` overrides this (parsed onto the target).
+  const globalRetainOnPartial =
+    typeof ctx.options.retainOnPartial === "boolean"
+      ? ctx.options.retainOnPartial
+      : isTruthyEnv(process.env.OPENCODE_MODELS_DISCOVERY_RETAIN_ON_PARTIAL);
 
   // Auth-failure pause: options > env > 30 min; 0 disables the pause.
   const authBackoffMs =
@@ -1742,28 +1982,32 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
     },
   };
 
+  const commitProviderModels = (providerID: string, models: readonly ModelEntry[]): void => {
+    // An identical re-poll leaves the applied state current: no version
+    // bump, so the cycle skips its catalog reload (a full host rebuild).
+    if (!samePayload(discovered.get(providerID), models)) stateVersion += 1;
+    const previousOwned = ownedModelIds.get(providerID) ?? new Set<string>();
+    const ownership = reconcileOwnedModelIds(previousOwned, models);
+    queueRemovals(providerID, ownership.removed);
+    const pending = pendingRemovals.get(providerID);
+    if (pending) {
+      for (const model of models) pending.delete(model.id);
+      if (pending.size === 0) pendingRemovals.delete(providerID);
+    }
+    ownedModelIds.set(providerID, ownership.retained);
+    discovered = retainLastGood(discovered, providerID, models);
+  };
+
   const applyPollResults = (results: ReadonlyMap<string, ModelEntry[] | undefined>): void => {
     for (const [providerID, models] of results) {
       if (models === undefined) continue;
-      // An identical re-poll leaves the applied state current: no version
-      // bump, so the cycle skips its catalog reload (a full host rebuild).
-      if (!samePayload(discovered.get(providerID), models)) stateVersion += 1;
       // Successful polls (including successful empty ones) refresh the cache
       // TTL clock; failed polls leave the last success untouched so the next
       // interval retry stays eligible. Reconcile runs only here, on actual
       // poll results, so TTL-skipped providers keep their catalog state.
       lastSuccessMs.set(providerID, Date.now());
       lastModelCounts.set(providerID, models.length);
-      const previousOwned = ownedModelIds.get(providerID) ?? new Set<string>();
-      const ownership = reconcileOwnedModelIds(previousOwned, models);
-      queueRemovals(providerID, ownership.removed);
-      const pending = pendingRemovals.get(providerID);
-      if (pending) {
-        for (const model of models) pending.delete(model.id);
-        if (pending.size === 0) pendingRemovals.delete(providerID);
-      }
-      ownedModelIds.set(providerID, ownership.retained);
-      discovered = retainLastGood(discovered, providerID, models);
+      commitProviderModels(providerID, models);
     }
   };
 
@@ -1922,7 +2166,42 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
     }
   }
 
-  type RefreshMode = "normal" | "force" | "watch" | "merge";
+  const cycleDeps: CycleLockDeps = {
+    statePath,
+    globalIntervalSeconds,
+    globalCacheForSeconds,
+    globalPollTimeoutMs,
+    lastSuccessMs,
+    lastPolledMs,
+    lastModelCounts,
+    lastTriggers,
+    authBlockedUntil,
+    lastErrorByProvider,
+    mergedModelIds,
+    commitProviderModels,
+    getLastRescanAtMs: () => lastRescanAtMs,
+    setLastRescanAtMs: (ms) => {
+      lastRescanAtMs = ms;
+    },
+  };
+
+  const dropRemovedTargets = (desired: readonly ProviderTarget[]): void => {
+    const desiredIds = new Set(desired.map((target) => target.id));
+    for (const target of targets) {
+      if (desiredIds.has(target.id)) continue;
+      const owned = ownedModelIds.get(target.id) ?? new Set<string>();
+      queueRemovals(target.id, owned);
+      ownedModelIds.delete(target.id);
+      discovered.delete(target.id);
+      mergedModelIds.delete(target.id);
+      lastErrorByProvider.delete(target.id);
+      authBlockedUntil.delete(target.id);
+      console.log(
+        `${LOG_PREFIX} Provider "${target.id}" removed from config; dropping ${owned.size} discovered model(s)`,
+      );
+    }
+    targets = [...desired];
+  };
 
   const refreshGeneration = async (
     generation: number,
@@ -1930,6 +2209,7 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
     providerFilter?: ReadonlySet<string>,
     extraTargets?: readonly ProviderTarget[],
   ): Promise<RefreshSummary | undefined> => {
+    let stateLockRelease: (() => void) | undefined;
     try {
       const { targets: freshAutoTargets, providers: freshProviders } = discoverAuto(
         runtimeConfigSources(),
@@ -1939,13 +2219,8 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
       );
       rebuildConfigBlocked(freshProviders);
       const desired = mergeTargets(manualTargets, freshAutoTargets);
-      // force bypasses both interval and cache TTL (rescan command); watch skips
-      // the interval gate but still respects the TTL (config-file edits); normal
-      // requires the interval AND stale-or-unset TTL.
-      // Merge is force-like: bypass interval + TTL + parameters cache, with
-      // an optional provider filter (merge command targets one provider).
       if (mode === "force") authBlockedUntil.clear();
-      let due =
+      const pickDue = (): ProviderTarget[] =>
         mode === "force" || mode === "merge"
           ? providerFilter === undefined
             ? desired
@@ -1960,53 +2235,36 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
               mode === "watch",
               authBlockedUntil,
             );
-      // Native merge targets (models.dev providers, no config entry) join the
-      // due set directly; they are never part of `desired`.
+      let due = pickDue();
+      if (mode !== "force" && mode !== "merge" && due.length > 0) {
+        syncFreshStateFromDisk(desired, cycleDeps);
+        due = pickDue();
+      }
       if (mode === "merge" && extraTargets !== undefined && extraTargets.length > 0) {
         due = [...due, ...extraTargets];
       }
-      // Provider ids that already hold models BEFORE this cycle, so an ack can
-      // say "kept last known" only where something was actually kept.
-      const withModels = [...discovered]
-        .filter(([, models]) => models.length > 0)
-        .map(([providerID]) => providerID);
-      // Diff base for the completion ack: model ids held before this cycle.
-      const previousIds = new Map(
-        [...discovered].map(
-          ([providerID, models]) =>
-            [providerID, new Set(models.map((model) => model.id))] as const,
-        ),
-      );
-      const storeAuthResolver = createStoreAuthResolver(ctx);
-      await enrichTargetsWithStoreAuth(due, storeAuthResolver);
-      // requireAuth: skip providers with no resolvable credential instead of
-      // importing a catalog that cannot be called (a public /models listing
-      // does not mean the models are usable without a key).
-      const pollable: ProviderTarget[] = [];
+      await enrichTargetsWithStoreAuth(due, createStoreAuthResolver(ctx));
+      let pollable: ProviderTarget[] = [];
       const skipped: string[] = [];
       for (const target of due) {
-        // The merge command is an explicit one-shot metadata fill, so it is
-        // never gated by requireAuth.
-        if (
-          mode !== "merge" &&
-          (target.requireAuth ?? globalRequireAuth) &&
-          !hasResolvedAuth(target)
-        ) {
+        if (mode !== "merge" && (target.requireAuth ?? globalRequireAuth) && !hasResolvedAuth(target)) {
           skipped.push(target.id);
           continue;
         }
         pollable.push(target);
       }
-      // Mark attempt time BEFORE polling so failing (or credential-skipped)
-      // providers never respin on the next tick; a successful commit is what
-      // actually refreshes catalog. Skipped providers must be stamped too —
-      // otherwise they stay "due" every second and spin a no-op refresh.
-      // Keep the prior stamps: a superseded attempt releases them (see below).
+      const locked = acquireCycleStateLock(mode, desired, due, pollable, skipped, cycleDeps);
+      stateLockRelease = locked.release;
+      const lockBusy = locked.busy;
+      due = locked.due;
+      pollable = locked.pollable;
+      const withModels = [...discovered].filter(([, models]) => models.length > 0).map(([id]) => id);
+      const previousIds = new Map(
+        [...discovered].map(([id, models]) => [id, new Set(models.map((m) => m.id))] as const),
+      );
       const priorPolledMs = new Map(due.map((target) => [target.id, lastPolledMs.get(target.id)] as const));
       const attemptedAt = Date.now();
       for (const target of due) lastPolledMs.set(target.id, attemptedAt);
-      // A merge cycle polls with enrichment forced on regardless of the
-      // standing flag, so gap-fill has metadata to fill from.
       const pollTargets =
         mode === "merge" ? pollable.map((target) => ({ ...target, enrich: true as const })) : pollable;
       const cycleFailures = new Map<string, PollFailure>();
@@ -2014,75 +2272,29 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
         cacheForSeconds: globalCacheForSeconds,
         intervalSeconds: globalIntervalSeconds,
         bypassParameterCache: mode === "force" || mode === "merge",
-        // The experiential catalog ignores its success TTL only for the
-        // force-mode rescan command; merge reuses the cached map.
         bypassCatalogTtl: mode === "force",
+        retainOnPartial: globalRetainOnPartial,
+        previousModels: discovered,
         onFailure: (providerID, failure) => {
           cycleFailures.set(providerID, failure);
         },
       });
       const mergeResults = mode === "merge" ? markMergeResults(results) : results;
       if (generation !== latestGeneration) {
-        // A superseded attempt committed nothing, so it must not count as an
-        // attempt. The newer cycle is already queued; with the stamps kept it
-        // sees these providers as polled and waits out the whole interval.
         for (const [providerID, prior] of priorPolledMs) {
           if (prior === undefined) lastPolledMs.delete(providerID);
           else lastPolledMs.set(providerID, prior);
         }
         return undefined;
       }
-
-      // Failure bookkeeping: persist the sanitized marker for the state file
-      // (console output never reaches opencode.log) and pause a provider after
-      // a 401/403 so a bad key is not polled every interval forever. A success
-      // clears both.
-      const settledAt = Date.now();
-      for (const target of pollable) {
-        const failure = cycleFailures.get(target.id);
-        if (failure === undefined) {
-          authBlockedUntil.delete(target.id);
-          lastErrorByProvider.delete(target.id);
-          continue;
-        }
-        lastErrorByProvider.set(target.id, {
-          marker: failure.marker,
-          ...(failure.status !== undefined ? { status: failure.status } : {}),
-          at: new Date(settledAt).toISOString(),
-        });
-        if ((failure.status === 401 || failure.status === 403) && authBackoffMs > 0) {
-          authBlockedUntil.set(target.id, settledAt + authBackoffMs);
-        }
-      }
-
-      const desiredIds = new Set(desired.map((target) => target.id));
-      for (const target of targets) {
-        if (desiredIds.has(target.id)) continue;
-        const owned = ownedModelIds.get(target.id) ?? new Set<string>();
-        queueRemovals(target.id, owned);
-        ownedModelIds.delete(target.id);
-        discovered.delete(target.id);
-        mergedModelIds.delete(target.id);
-        lastErrorByProvider.delete(target.id);
-        authBlockedUntil.delete(target.id);
-        console.log(
-          `${LOG_PREFIX} Provider "${target.id}" removed from config; dropping ${owned.size} discovered model(s)`,
-        );
-      }
-      targets = desired;
+      applyCycleFailures(pollable, cycleFailures, authBlockedUntil, lastErrorByProvider, authBackoffMs);
+      dropRemovedTargets(desired);
       applyPollResults(mergeResults);
       if (mode === "merge") {
         for (const [providerID, models] of mergeResults) {
-          if (models === undefined) continue;
-          mergedModelIds.set(providerID, new Set(models.map((model) => model.id)));
+          if (models !== undefined) mergedModelIds.set(providerID, new Set(models.map((m) => m.id)));
         }
       }
-      // Re-fire the catalog transform so the fresh closure map commits, but
-      // only when the closure state moved past what the transform last
-      // applied (or a command asked): every reload is a full host catalog
-      // rebuild, and a cycle whose polls all failed or came back identical
-      // changes nothing. No surface means poll-only mode: clocks and
-      // snapshots still advance.
       const stateChanged = appliedVersion !== stateVersion || pendingRemovals.size > 0;
       if (
         catalogRegistration !== undefined &&
@@ -2095,60 +2307,8 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
           safeFailure("catalog-reload", "runtime");
         }
       }
-      // Snapshot to disk once per cycle that actually polled providers: a
-      // merged snapshot of ALL configured providers, so TTL-skipped ones
-      // keep their clocks on disk. Failures keep their previous
-      // lastSuccessMs (success-only clock); only polled providers adopt the
-      // cycle trigger, the rest preserve theirs. Force cycles (rescan
-      // command) stamp lastRescanAt, preserved across non-force writes. A
-      // disk error must never fail the refresh.
-      if (due.length > 0) {
-        try {
-          const trigger: StateTrigger =
-            mode === "force" || mode === "merge" ? "command" : mode === "watch" ? "watch" : "poll";
-          if (mode === "force") lastRescanAtMs = Date.now();
-          const polledIds = new Set(due.map((target) => target.id));
-          const entries = new Map<string, ProviderStateInput>();
-          // Snapshot config targets plus native/rehydrated providers living
-          // in `discovered` (they have no config target to iterate).
-          const stateTargets: Array<{ id: string; cacheForSeconds?: number }> = [...targets];
-          for (const providerID of discovered.keys()) {
-            if (!stateTargets.some((target) => target.id === providerID)) {
-              stateTargets.push({ id: providerID });
-            }
-          }
-          for (const target of stateTargets) {
-            const successMs = lastSuccessMs.get(target.id);
-            const polledMs = lastPolledMs.get(target.id);
-            if (successMs === undefined && polledMs === undefined) continue;
-            const entryTrigger = polledIds.has(target.id)
-              ? trigger
-              : (lastTriggers.get(target.id) ?? trigger);
-            let entry: ProviderStateInput = {
-              lastSuccessMs: successMs,
-              lastPolledMs: polledMs,
-              modelCount: lastModelCounts.get(target.id) ?? 0,
-              cacheForSeconds: target.cacheForSeconds ?? globalCacheForSeconds ?? null,
-              lastTrigger: entryTrigger,
-              // Persist the payloads too: the catalog is process-local, so a
-              // restart inside the TTL rehydrates from here instead of polling.
-              models: discovered.get(target.id),
-            };
-            const lastError = lastErrorByProvider.get(target.id);
-            if (lastError !== undefined) entry.lastError = lastError;
-            // mergedModelIds rides every write (not only merge cycles) so a
-            // normal cycle never erases the recorded ids.
-            const mergedIds = mergedModelIds.get(target.id);
-            if (mergedIds !== undefined) entry = withMergedModelIds(entry, [...mergedIds]);
-            entries.set(target.id, entry);
-            lastTriggers.set(target.id, entryTrigger);
-          }
-          if (entries.size > 0) {
-            writeStateFile(statePath, buildStateFile(entries, lastRescanAtMs));
-          }
-        } catch {
-          safeFailure("state-file-write", "runtime");
-        }
+      if (due.length > 0 && !lockBusy) {
+        snapshotCycleState(mode, due, targets, discovered, cycleDeps);
       }
       return buildRefreshSummary(due, results, {
         failures: [...cycleFailures].map(([providerID, failure]) => ({ providerID, ...failure })),
@@ -2159,6 +2319,8 @@ async function setupInternal(ctx: PluginContextLite): Promise<Cleanup | void> {
     } catch {
       safeFailure("refresh", "runtime");
       return { outcome: "error", polled: 0, discoveredCounts: [], failed: [] };
+    } finally {
+      stateLockRelease?.();
     }
   };
 

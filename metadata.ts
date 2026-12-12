@@ -709,6 +709,52 @@ export function retainLastGood(
   return retained;
 }
 
+export const PARTIAL_CATALOG_MIN_MODELS = 50;
+export const PARTIAL_CATALOG_MIN_PREFIXES = 3;
+export const PARTIAL_CATALOG_MAX_SHRINK_RATIO = 0.5;
+export const PARTIAL_CATALOG_MIN_LOST_PREFIXES = 2;
+export const PARTIAL_CATALOG_TIMEOUT_WINDOW_MS = 9_000;
+
+function collectUpstreamPrefixes(models: readonly ModelEntry[]): Set<string> {
+  const prefixes = new Set<string>();
+  for (const model of models) {
+    const prefix = gatewayUpstreamProvider(model.id);
+    if (prefix !== undefined) prefixes.add(prefix);
+  }
+  return prefixes;
+}
+
+/**
+ * Detect a truncated multi-prefix gateway response (e.g. Bifrost returning 200
+ * with a single upstream after others timed out around 9-10s).
+ */
+export function isPartialGatewayCatalog(
+  previous: readonly ModelEntry[] | undefined,
+  next: readonly ModelEntry[],
+  pollDurationMs?: number,
+): boolean {
+  if (previous === undefined || previous.length < PARTIAL_CATALOG_MIN_MODELS) return false;
+  const previousPrefixes = collectUpstreamPrefixes(previous);
+  if (previousPrefixes.size < PARTIAL_CATALOG_MIN_PREFIXES) return false;
+  const nextPrefixes = collectUpstreamPrefixes(next);
+  let lostPrefixes = 0;
+  for (const prefix of previousPrefixes) {
+    if (!nextPrefixes.has(prefix)) lostPrefixes += 1;
+  }
+  if (
+    next.length <= previous.length * PARTIAL_CATALOG_MAX_SHRINK_RATIO ||
+    lostPrefixes >= PARTIAL_CATALOG_MIN_LOST_PREFIXES
+  ) {
+    return true;
+  }
+  return (
+    pollDurationMs !== undefined &&
+    Number.isFinite(pollDurationMs) &&
+    pollDurationMs >= PARTIAL_CATALOG_TIMEOUT_WINDOW_MS &&
+    lostPrefixes >= 1
+  );
+}
+
 /** Reconcile plugin-owned IDs without coupling ownership to rich model metadata. */
 export function reconcileOwnedModelIds(
   previousOwned: ReadonlySet<string>,

@@ -72,6 +72,8 @@ export interface ProviderTarget {
   readonly query?: Record<string, string>;
   /** Opt-in page walking for paginated catalogs. */
   readonly pagination?: ProviderPagination;
+  /** Opt-in guard: retain last-good models on multi-prefix gateway partial drops/timeouts (default false). */
+  readonly retainOnPartial?: boolean;
 }
 
 export type ProviderConfigMap = Record<string, Record<string, unknown>>;
@@ -306,6 +308,7 @@ export function parseProviders(
         ? (e.headers as Record<string, string>)
         : undefined;
     const requireAuth = typeof e.requireAuth === "boolean" ? e.requireAuth : undefined;
+    const retainOnPartial = typeof e.retainOnPartial === "boolean" ? e.retainOnPartial : undefined;
     const query = parseQueryRecord(e.query);
     const pagination = parsePagination(e.pagination);
     targets.push({
@@ -319,6 +322,7 @@ export function parseProviders(
       enabled,
       ...(parametersPath ? { parametersPath } : {}),
       ...(requireAuth !== undefined ? { requireAuth } : {}),
+      ...(retainOnPartial !== undefined ? { retainOnPartial } : {}),
       ...(query !== undefined ? { query } : {}),
       ...(pagination !== undefined ? { pagination } : {}),
     });
@@ -498,10 +502,12 @@ export function selectAutoTargets(
     }
 
     let requireAuth: boolean | undefined;
+    let retainOnPartial: boolean | undefined;
     let query: Record<string, string> | undefined;
     let pagination: ProviderPagination | undefined;
     if (isRecord(flag)) {
       if (typeof flag.requireAuth === "boolean") requireAuth = flag.requireAuth;
+      if (typeof flag.retainOnPartial === "boolean") retainOnPartial = flag.retainOnPartial;
       query = parseQueryRecord(flag.query);
       pagination = parsePagination(flag.pagination);
     }
@@ -622,6 +628,7 @@ export function selectAutoTargets(
       ...(pollTimeoutMs !== undefined ? { pollTimeoutMs } : {}),
       ...(parametersPath ? { parametersPath } : {}),
       ...(requireAuth !== undefined ? { requireAuth } : {}),
+      ...(retainOnPartial !== undefined ? { retainOnPartial } : {}),
       ...(query !== undefined ? { query } : {}),
       ...(pagination !== undefined ? { pagination } : {}),
     });

@@ -64,6 +64,7 @@
   // Relative endpoint URLs resolve against baseURL.
   // Other per-provider fields:
   //   "requireAuth": true       -> skip the provider when no credential resolves
+  //   "retainOnPartial": true   -> retain last-good gateway catalog on partial drops (default false)
   //   "query": { "fields": "id,name" }  -> query params on every poll
   //   "pagination": { "pageParam": "page", "perPageParam": "per_page",
   //                   "perPage": 1000, "maxPages": 10 }

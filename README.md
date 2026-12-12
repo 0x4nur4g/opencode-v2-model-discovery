@@ -66,6 +66,7 @@ Every option resolves through the same chain, highest first: per-provider → pl
 | `modelsDiscovery.pollTimeoutSeconds` | provider | `20` | Stall window: abort after this long with **no bytes** (headers or body). Hard ceiling is 10x this value for the whole exchange; min `5`. |
 | `modelsDiscovery.parametersPath` | provider | off | Per-model parameters endpoint for providers whose `/models` lacks effort data (e.g. `/api/models/parameters`). |
 | `modelsDiscovery.requireAuth` | provider | plugin/env | Poll only when a credential resolves; otherwise skip the provider for that cycle. |
+| `modelsDiscovery.retainOnPartial` | provider | `false` | Opt-in guard: retain last-good multi-prefix gateway models when a 200 response drops models/prefixes or hits a `>=9s` timeout window (`partial-catalog`). |
 | `modelsDiscovery.apiKeyHeader` | provider | `Authorization` | Header carrying the key for this provider's polls. Set to `x-bf-vk` for Bifrost virtual keys (raw key, no `Bearer` prefix). Overrides provider-level `apiKeyHeader`. |
 | `modelsDiscovery.query` | provider | off | Query parameters added to every poll request, e.g. `{ "fields": "id,name" }`. |
 | `modelsDiscovery.pagination` | provider | off | Page walking: `{ pageParam, perPageParam, perPage, maxPages }` (defaults `page`, off, off, `10`; max `100`). Stops on a short/empty/repeated page. |
@@ -74,10 +75,11 @@ Every option resolves through the same chain, highest first: per-provider → pl
 | `pollTimeoutSeconds` | plugin / env | `20` | Stall window for every target; min `5`. |
 | `parametersPath` | plugin / env | off | Global fallback parameters endpoint. |
 | `requireAuth` | plugin / env | off | Global default for `modelsDiscovery.requireAuth`. |
+| `retainOnPartial` | plugin / env | `false` | Global default for `modelsDiscovery.retainOnPartial`. |
 | `authBackoffSeconds` | plugin / env | `1800` | Pause after a 401/403 before that provider is polled again; `0` disables; min `60`. |
 | `background` | plugin / env | `true` | Boot mode: `true` runs the first poll after `setup` resolves (off the host's plugin-activation path); `false` awaits the first poll inside `setup`. |
 | `backgroundDeferMs` | plugin / env | `3000` | Background boot only: delay before the transform body arms and the first cycle runs; clamped `0`..`60000`. |
-| `providers` | plugin | — | Manual targets: `{ id, baseURL, apiKeyEnv, apiKeyHeader, headers, filter, integrationID, enabled, requireAuth, query, pagination }`. `enabled: false` blocks a provider id entirely. |
+| `providers` | plugin | — | Manual targets: `{ id, baseURL, apiKeyEnv, apiKeyHeader, headers, filter, integrationID, enabled, requireAuth, retainOnPartial, query, pagination }`. `enabled: false` blocks a provider id entirely. |
 | `filter` | provider / manual target | — | Only inject model ids containing this substring. |
 | `apiKey` | provider | — | Literal or `{env:VAR}` interpolation; sent as `Authorization: Bearer …` unless `apiKeyHeader` overrides it. |
 | `apiKeyEnv` | provider / manual target | — | Environment variable holding the key. |
@@ -87,6 +89,7 @@ Every option resolves through the same chain, highest first: per-provider → pl
 | `OPENCODE_MODELS_DISCOVERY_CACHE_FOR_SECONDS` | env | — | Overrides `cacheFor`. |
 | `OPENCODE_MODELS_DISCOVERY_POLL_TIMEOUT_SECONDS` | env | — | Overrides `pollTimeoutSeconds`. |
 | `OPENCODE_MODELS_DISCOVERY_REQUIRE_AUTH` | env | — | Overrides `requireAuth` (`true`/`false`, also `1`/`0`). |
+| `OPENCODE_MODELS_DISCOVERY_RETAIN_ON_PARTIAL` | env | — | Overrides `retainOnPartial` (`true`/`false`, also `1`/`0`). |
 | `OPENCODE_MODELS_DISCOVERY_AUTH_BACKOFF_SECONDS` | env | — | Overrides `authBackoffSeconds`. |
 | `OPENCODE_MODELS_DISCOVERY_PARAMETERS_PATH` | env | — | Overrides `parametersPath`. |
 | `OPENCODE_MODELS_DISCOVERY_DEFAULT_ENABLED` | env | — | Default on/off when a provider has no explicit `modelsDiscovery` flag. |
@@ -110,7 +113,8 @@ An optional `parametersPath` endpoint (e.g. Bifrost's `/api/models/parameters`) 
 
 ## Behavior
 
-- Failed polls (timeout, non-2xx, bad JSON) keep the provider's last-good models — a transient outage never empties the catalog. Acks and the state file name the sanitized cause (`status=401`, `poll-timeout`, `response-parse`, `response-shape`, `pagination`), and acks distinguish "kept last known" from "failed, no previous models".
+- Failed polls (timeout, non-2xx, bad JSON) keep the provider's last-good models — a transient outage never empties the catalog. Acks and the state file name the sanitized cause (`status=401`, `poll-timeout`, `response-parse`, `response-shape`, `pagination`, `partial-catalog`), and acks distinguish "kept last known" from "failed, no previous models".
+- With opt-in `retainOnPartial: true` (off by default), a multi-prefix gateway catalog (`>= 50` models and `>= 3` upstream prefixes) that shrinks sharply (`<= 50%` models or `>= 2` lost prefixes) or loses `>= 1` prefix after a `>= 9s` timeout window keeps the last-good catalog and records the `partial-catalog` marker.
 - A provider that answers 401/403 is paused for `authBackoffSeconds` (default 30 min, `0` disables) instead of being retried every interval; a config edit or a rescan retries it immediately.
 - The fetch timeout is a **stall** window: the abort fires only after that long with no bytes, so a large catalog that is still streaming is never cut off mid-body. An abort reports `poll-timeout`, never `response-parse`; the parse marker now means malformed JSON only.
 - A successful empty poll removes previously discovered models; models you registered yourself are never touched.
@@ -160,7 +164,8 @@ The plugin snapshots poll clocks and counts to `${XDG_STATE_HOME:-~/.local/state
 - `lastError` (optional) carries the last sanitized failure — `{ "marker": "status", "status": 401, "at": "…" }` — and is removed after the next successful poll. This is the durable diagnostic surface: plugin console output does not reach `opencode.log`.
 - At startup the file seeds the clocks — a provider inside its `cacheFor` TTL stays cached across restarts.
 - It also seeds the discovered `models` payloads. The catalog lives in the server process only (nothing persists it to disk), so without this a restart inside a TTL would skip polling *and* have nothing to upsert — providers absent from config and from the models.dev registry would show zero models until the TTL expired. Rehydrated models re-apply through the same catalog transform, with no network call.
-- Atomic write (temp file + rename); file mode `0600`, directory `0700`. A write failure only warns.
+- Atomic write (unique temp file + rename); file mode `0600`, directory `0700`. A write failure only warns.
+- Automatic cross-instance coordination: before polling, normal/watch cycles sync any fresher `state.json` snapshot written by another OpenCode instance and coordinate via an atomic `state.json.lock` (`state.json` double-checked after lock acquisition) so concurrent instances avoid duplicate polls.
 - Never stores credentials or URLs — timestamps, counts, trigger, TTL, and the discovered model payloads (ids, names, enrichment metadata) only.
 - A `version: 1` file (clocks only) is ignored: the upgrade path is one cold-start poll cycle, which rewrites it as `version: 2`.
 
