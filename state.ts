@@ -7,7 +7,7 @@
 // seeds clocks + models at startup and records successful cycles. Never
 // credentials.
 // @ts-ignore -- runtime builtin; local types keep compilation dependency-free.
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 // @ts-ignore -- runtime builtin; local types keep compilation dependency-free.
 import { homedir } from "node:os";
 // @ts-ignore -- runtime builtin; local types keep compilation dependency-free.
@@ -39,8 +39,9 @@ export interface ProviderStateEntry {
 
 /**
  * Sanitized poll failure for the state file: a marker (`poll`, `poll-timeout`,
- * `status`, `response-parse`, `response-shape`, `pagination`) plus an HTTP
- * status when one exists. Never carries URLs, bodies, or credentials.
+ * `status`, `response-parse`, `response-shape`, `pagination`,
+ * `partial-catalog`) plus an HTTP status when one exists. Never carries URLs,
+ * bodies, or credentials.
  */
 export interface ProviderStateError {
   marker: string;
@@ -205,9 +206,92 @@ export function buildStateFile(
   return state;
 }
 
+export const DEFAULT_STATE_LOCK_STALE_MS = 60_000;
+
+export type StateLockResult =
+  | { readonly status: "acquired"; readonly release: () => void }
+  | { readonly status: "busy" }
+  | { readonly status: "unavailable" };
+
+export function resolveStateLockPath(statePath: string): string {
+  return `${statePath}.lock`;
+}
+
+function inspectLockState(
+  lockPath: string,
+  now: number,
+  staleMs: number,
+): "active" | "stale" | "missing" {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(lockPath, "utf8"));
+    if (isRecord(parsed) && typeof parsed.at === "string") {
+      const atMs = Date.parse(parsed.at);
+      if (Number.isFinite(atMs)) return now - atMs >= staleMs ? "stale" : "active";
+    }
+  } catch (err) {
+    if ((err as { code?: unknown })?.code === "ENOENT") return "missing";
+    // Empty mid-write or corrupt JSON; fall through to mtime check.
+  }
+  try {
+    return now - statSync(lockPath).mtimeMs >= staleMs ? "stale" : "active";
+  } catch (err) {
+    return (err as { code?: unknown })?.code === "ENOENT" ? "missing" : "active";
+  }
+}
+
+export function acquireStateLock(
+  statePath: string,
+  staleMs: number = DEFAULT_STATE_LOCK_STALE_MS,
+  now: number = Date.now(),
+): StateLockResult {
+  const lockPath = resolveStateLockPath(statePath);
+  const effectiveStaleMs = Math.max(1, Math.trunc(staleMs));
+  const token = `${process.pid}-${now}-${Math.random().toString(36).slice(2, 10)}`;
+  const payload = `${JSON.stringify({ pid: process.pid, at: new Date(now).toISOString(), token })}\n`;
+  try {
+    mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  } catch {
+    return { status: "unavailable" };
+  }
+  const tryCreate = (): "ok" | "exists" | "unavailable" => {
+    try {
+      writeFileSync(lockPath, payload, { flag: "wx", mode: 0o600 });
+      return "ok";
+    } catch (err) {
+      return (err as { code?: unknown })?.code === "EEXIST" ? "exists" : "unavailable";
+    }
+  };
+  let attempt = tryCreate();
+  if (attempt === "exists") {
+    const lockState = inspectLockState(lockPath, now, effectiveStaleMs);
+    if (lockState === "active") return { status: "busy" };
+    if (lockState === "stale") {
+      try {
+        rmSync(lockPath, { force: true });
+      } catch {
+        // Best-effort stale lock removal; retry still decides atomically.
+      }
+    }
+    attempt = tryCreate();
+    if (attempt === "exists") return { status: "busy" };
+  }
+  if (attempt === "unavailable") return { status: "unavailable" };
+  return {
+    status: "acquired",
+    release: (): void => {
+      try {
+        const parsed: unknown = JSON.parse(readFileSync(lockPath, "utf8"));
+        if (isRecord(parsed) && parsed.token === token) rmSync(lockPath, { force: true });
+      } catch {
+        // Best-effort release; never throws or logs raw errors.
+      }
+    },
+  };
+}
+
 export function writeStateFile(path: string, state: DiscoveryStateFile): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmpPath = `${path}.tmp-${process.pid}`;
+  const tmpPath = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
     writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmpPath, path);

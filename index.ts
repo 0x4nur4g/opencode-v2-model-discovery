@@ -49,6 +49,7 @@ export {
   gatewayDisplayName,
   gatewayUpstreamProvider,
   isBuiltinProviderRecord,
+  isPartialGatewayCatalog,
   mergeTargets,
   parseModelMetadata,
   reconcileOwnedModelIds,
